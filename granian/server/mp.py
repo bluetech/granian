@@ -1,4 +1,5 @@
 import asyncio
+import io
 import multiprocessing
 import os
 import sys
@@ -80,7 +81,8 @@ class WorkerProcess(AbstractWorker):
             if ipc:
                 _ipc_fd = os.dup(ipc.fileno())
                 os.set_blocking(_ipc_fd, False)
-                _ipc_handle = IPCSenderHandle(_ipc_fd)
+                with io.FileIO(_ipc_fd, 'wb', closefd=True) as ipc_file:
+                    _ipc_handle = IPCSenderHandle(ipc_file)
 
             loop = loops.get(loop_impl) if loop_impl else None
             callback = callback_loader()
@@ -683,7 +685,8 @@ class MPServer(AbstractServer[WorkerProcess]):
             # WARN: on Windows, `os.set_blocking` is available only on Py >= 3.12.
             #       Doesn't really matter, given the call fails when available U.U
             os.set_blocking(rxd, False)
-            self._ipc[idx] = (IPCReceiverHandle(idx, rxd), tx, rx)
+            with io.FileIO(rxd, 'rb', closefd=True) as ipc_file:
+                self._ipc[idx] = (IPCReceiverHandle(idx, ipc_file), tx, rx)
 
         # NOTE: given we use IPC only for metrics right now, let's run the receivers
         #       only if metrics collection is actually enabled.
@@ -701,7 +704,8 @@ class MPServer(AbstractServer[WorkerProcess]):
         rx, tx = multiprocessing.Pipe(False)
         rxd = os.dup(rx.fileno())
         os.set_blocking(rxd, False)
-        handle = IPCReceiverHandle(idx, rxd)
+        with io.FileIO(rxd, 'rb', closefd=True) as ipc_file:
+            handle = IPCReceiverHandle(idx, ipc_file)
         handle.run(self._ipc_sig, self._metrics)
         self._ipc[idx] = (handle, tx, rx)
 

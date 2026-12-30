@@ -1,9 +1,9 @@
 #[cfg(not(Py_GIL_DISABLED))]
 #[cfg(unix)]
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{BorrowedFd, OwnedFd};
 #[cfg(not(Py_GIL_DISABLED))]
 #[cfg(windows)]
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::io::OwnedHandle;
 
 #[cfg(not(Py_GIL_DISABLED))]
 use anyhow::Result;
@@ -22,6 +22,26 @@ use tokio::{
 };
 
 use pyo3::prelude::*;
+
+#[cfg(not(Py_GIL_DISABLED))]
+#[cfg(unix)]
+fn owned_fd_from_py(file: &Bound<PyAny>) -> PyResult<OwnedFd> {
+    let file_type = PyModule::import(file.py(), "io")?.getattr("FileIO")?;
+    if !file.is_exact_instance(&file_type) {
+        return Err(pyo3::exceptions::PyTypeError::new_err("expected an io.FileIO instance"));
+    }
+
+    let fd = file.call_method0("fileno")?.extract::<i64>()?;
+    let fd = i32::try_from(fd).map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid file descriptor"))?;
+    if fd < 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err("file is closed"));
+    }
+
+    // SAFETY: `file` is an exact, live Python FileIO object. The GIL remains held
+    // while the descriptor is borrowed and cloned into a distinct owned handle.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    Ok(borrowed.try_clone_to_owned()?)
+}
 
 #[cfg(not(Py_GIL_DISABLED))]
 #[pyclass(frozen, module = "granian._granian")]
@@ -47,22 +67,11 @@ impl IPCReceiverHandle {
 impl IPCReceiverHandle {
     #[cfg(unix)]
     #[new]
-    pub fn new(id: usize, fd: RawFd) -> Self {
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        Self {
+    pub fn new(id: usize, file: &Bound<PyAny>) -> PyResult<Self> {
+        Ok(Self {
             id,
-            fd: std::sync::Mutex::new(Some(fd)),
-        }
-    }
-
-    #[cfg(windows)]
-    #[new]
-    pub fn new(id: usize, fd: Py<PyAny>) -> Self {
-        let fd = unsafe { OwnedHandle::from_raw_handle(pyo3::ffi::PyLong_AsVoidPtr(fd.as_ptr())) };
-        Self {
-            id,
-            fd: std::sync::Mutex::new(Some(fd)),
-        }
+            fd: std::sync::Mutex::new(Some(owned_fd_from_py(file)?)),
+        })
     }
 
     fn run(
@@ -148,24 +157,10 @@ impl IPCSenderHandle {
 #[pymethods]
 impl IPCSenderHandle {
     #[new]
-    pub fn new(fd: RawFd) -> Self {
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        Self {
-            fd: std::sync::Mutex::new(Some(fd)),
-        }
-    }
-}
-
-#[cfg(not(Py_GIL_DISABLED))]
-#[cfg(windows)]
-#[pymethods]
-impl IPCSenderHandle {
-    #[new]
-    pub fn new(fd: Py<PyAny>) -> Self {
-        let fd = unsafe { OwnedHandle::from_raw_handle(pyo3::ffi::PyLong_AsVoidPtr(fd.as_ptr())) };
-        Self {
-            fd: std::sync::Mutex::new(Some(fd)),
-        }
+    pub fn new(file: &Bound<PyAny>) -> PyResult<Self> {
+        Ok(Self {
+            fd: std::sync::Mutex::new(Some(owned_fd_from_py(file)?)),
+        })
     }
 }
 

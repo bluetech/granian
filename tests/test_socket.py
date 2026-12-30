@@ -1,9 +1,11 @@
 import gc
+import io
+import os
 import socket
 
 import pytest
 
-from granian._granian import SocketHolder
+from granian._granian import IPCReceiverHandle, IPCSenderHandle, SocketHolder
 
 
 def test_socket_holder_clones_python_socket():
@@ -48,3 +50,19 @@ def test_socket_holder_rejects_raw_and_closed_descriptors():
     sock.close()
     with pytest.raises(ValueError, match='closed'):
         SocketHolder(sock, 0)
+
+
+def test_ipc_handles_clone_owned_file_objects():
+    receiver_fd, sender_fd = os.pipe()
+    with io.FileIO(receiver_fd, 'rb', closefd=True) as receiver:
+        receiver_handle = IPCReceiverHandle(0, receiver)
+    with io.FileIO(sender_fd, 'wb', closefd=True) as sender:
+        sender_handle = IPCSenderHandle(sender)
+
+    assert receiver_handle is not None
+    assert sender_handle is not None
+
+    with pytest.raises(TypeError, match='io.FileIO'):
+        IPCReceiverHandle(0, receiver_fd)
+    with pytest.raises(TypeError, match='io.FileIO'):
+        IPCSenderHandle(sender_fd)
