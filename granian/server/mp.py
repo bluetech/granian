@@ -1,7 +1,6 @@
 import asyncio
 import multiprocessing
 import os
-import socket
 import sys
 import threading
 from collections.abc import Callable
@@ -74,10 +73,11 @@ class WorkerProcess(AbstractWorker):
             load_env(env_files)
 
             _ipc_handle = None
-            sock, _sso = sock
-            if sys.platform == 'win32':
-                sock = (None, SocketHolder(_sso.fileno()))
-            elif ipc:
+            sock, py_socket, backlog = sock
+            if py_socket is not None:
+                sock = (sock[0], SocketHolder(py_socket, backlog))
+                py_socket.close()
+            if ipc:
                 _ipc_fd = os.dup(ipc.fileno())
                 os.set_blocking(_ipc_fd, False)
                 _ipc_handle = IPCSenderHandle(_ipc_fd)
@@ -650,16 +650,13 @@ class MPServer(AbstractServer[WorkerProcess]):
 
     def _init_shared_socket(self):
         super()._init_shared_socket()
-        self._sso = None
-        if self._shd is not None:
-            sock = socket.socket(fileno=self._sfd)
-            sock.set_inheritable(True)
-            self._sso = sock
+        self._sso = self._shd.get_socket() if self._shd is not None else None
 
     def _drop_shared_socket(self):
         if self._sso is not None:
             self._sso.close()
             self._sso = None
+        super()._drop_shared_socket()
 
     def _write_pidfile(self):
         super()._write_pidfile()
@@ -747,7 +744,11 @@ class MPServer(AbstractServer[WorkerProcess]):
                 idx + 1,
                 self.process_name,
                 callback_loader,
-                ((self._ssp, self._shd), self._sso),
+                (
+                    (self._ssp, None),
+                    self._sso,
+                    self.backlog,
+                ),
                 # NOTE: given we use IPC only for metrics right now, let's share the pipe
                 #       only if metrics collection is actually enabled.
                 self._ipc[idx][1] if self.metrics_enabled else None,

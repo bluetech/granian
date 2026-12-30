@@ -249,7 +249,6 @@ class AbstractServer(Generic[WT]):
         )
         self._ssp = None
         self._shd = None
-        self._sfd = None
         self._metrics = MetricsAggregator(self.workers)
         self._metrics_exporter = MetricsExporter(self._metrics)
         self.wrks: list[WT] = []
@@ -371,11 +370,10 @@ class AbstractServer(Generic[WT]):
                 self._ssp.build()
                 return
         self._shd = self._ssp.build()
-        self._sfd = self._shd.get_fd()
         self._ssp = None
 
     def _drop_shared_socket(self):
-        pass
+        self._shd = None
 
     def signal_handler_interrupt(self, *args, **kwargs):
         self.interrupt_signal = True

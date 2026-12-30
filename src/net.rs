@@ -4,13 +4,155 @@ use pyo3::{IntoPyObjectExt, prelude::*};
 use std::net::{IpAddr, TcpListener};
 #[cfg(unix)]
 use std::os::unix::{
-    io::{AsRawFd, FromRawFd},
+    io::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
     net::UnixListener,
 };
 #[cfg(windows)]
-use std::os::windows::io::{AsRawSocket, FromRawSocket};
+use std::os::windows::io::{AsRawSocket, BorrowedSocket, FromRawSocket, IntoRawSocket, OwnedSocket};
 
 use socket2::{Domain, Protocol, Socket, Type};
+
+struct PythonSocket {
+    socket: Socket,
+    uds: bool,
+    listening: bool,
+}
+
+#[cfg(unix)]
+fn socket_from_py(sock: &Bound<PyAny>) -> PyResult<PythonSocket> {
+    let socket_module = PyModule::import(sock.py(), "socket")?;
+    let socket_type = socket_module.getattr("socket")?;
+    if !sock.is_exact_instance(&socket_type) {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "expected a socket.socket instance",
+        ));
+    }
+
+    let fd = sock.call_method0("fileno")?.extract::<i64>()?;
+    let fd = i32::try_from(fd).map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid socket descriptor"))?;
+    if fd < 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err("socket is closed"));
+    }
+
+    let family = sock.getattr("family")?.extract::<i32>()?;
+    let inet = socket_module.getattr("AF_INET")?.extract::<i32>()?;
+    let inet6 = socket_module.getattr("AF_INET6")?.extract::<i32>()?;
+    let unix = socket_module.getattr("AF_UNIX")?.extract::<i32>()?;
+    if family != inet && family != inet6 && family != unix {
+        return Err(pyo3::exceptions::PyValueError::new_err("expected an IP or Unix socket"));
+    }
+
+    let sol_socket = socket_module.getattr("SOL_SOCKET")?;
+    let stream = socket_module.getattr("SOCK_STREAM")?.extract::<i32>()?;
+    let so_type = socket_module.getattr("SO_TYPE")?;
+    if sock
+        .call_method1("getsockopt", (sol_socket.clone(), so_type))?
+        .extract::<i32>()?
+        != stream
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err("expected a stream socket"));
+    }
+    let so_acceptconn = socket_module.getattr("SO_ACCEPTCONN")?;
+    let listening = sock
+        .call_method1("getsockopt", (sol_socket, so_acceptconn))?
+        .extract::<i32>()?
+        != 0;
+
+    // SAFETY: `sock` is an exact, live Python socket object. The GIL remains held
+    // while the descriptor is borrowed and cloned into a distinct owned handle.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    Ok(PythonSocket {
+        socket: Socket::from(borrowed.try_clone_to_owned()?),
+        uds: family == unix,
+        listening,
+    })
+}
+
+#[cfg(unix)]
+fn socket_to_py(py: Python, socket: Socket) -> PyResult<Py<PyAny>> {
+    let socket_type = PyModule::import(py, "socket")?.getattr("socket")?;
+    let fd = socket.as_raw_fd();
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("fileno", fd)?;
+    let fd = socket.into_raw_fd();
+    let result = socket_type.call((), Some(&kwargs));
+    match result {
+        Ok(sock) => Ok(sock.unbind()),
+        Err(err) => {
+            // SAFETY: `socket` transferred its ownership to `fd`, and Python did
+            // not accept it, so ownership must be reclaimed here.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn socket_from_py(sock: &Bound<PyAny>) -> PyResult<PythonSocket> {
+    let socket_module = PyModule::import(sock.py(), "socket")?;
+    let socket_type = socket_module.getattr("socket")?;
+    if !sock.is_exact_instance(&socket_type) {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "expected a socket.socket instance",
+        ));
+    }
+
+    let fd = sock.call_method0("fileno")?.extract::<i64>()?;
+    if fd < 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err("socket is closed"));
+    }
+
+    let family = sock.getattr("family")?.extract::<i32>()?;
+    let inet = socket_module.getattr("AF_INET")?.extract::<i32>()?;
+    let inet6 = socket_module.getattr("AF_INET6")?.extract::<i32>()?;
+    if family != inet && family != inet6 {
+        return Err(pyo3::exceptions::PyValueError::new_err("expected an IP socket"));
+    }
+
+    let sol_socket = socket_module.getattr("SOL_SOCKET")?;
+    let stream = socket_module.getattr("SOCK_STREAM")?.extract::<i32>()?;
+    let so_type = socket_module.getattr("SO_TYPE")?;
+    if sock
+        .call_method1("getsockopt", (sol_socket.clone(), so_type))?
+        .extract::<i32>()?
+        != stream
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err("expected a stream socket"));
+    }
+    let so_acceptconn = socket_module.getattr("SO_ACCEPTCONN")?;
+    let listening = sock
+        .call_method1("getsockopt", (sol_socket, so_acceptconn))?
+        .extract::<i32>()?
+        != 0;
+
+    // SAFETY: `sock` is an exact, live Python socket object. The GIL remains held
+    // while the socket is borrowed and cloned into a distinct owned handle.
+    let borrowed = unsafe { BorrowedSocket::borrow_raw(fd as u64) };
+    Ok(PythonSocket {
+        socket: Socket::from(borrowed.try_clone_to_owned()?),
+        uds: false,
+        listening,
+    })
+}
+
+#[cfg(windows)]
+fn socket_to_py(py: Python, socket: Socket) -> PyResult<Py<PyAny>> {
+    let socket_type = PyModule::import(py, "socket")?.getattr("socket")?;
+    let fd = socket.as_raw_socket();
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("fileno", fd)?;
+    let fd = socket.into_raw_socket();
+    let result = socket_type.call((), Some(&kwargs));
+    match result {
+        Ok(sock) => Ok(sock.unbind()),
+        Err(err) => {
+            // SAFETY: `socket` transferred its ownership to `fd`, and Python did
+            // not accept it, so ownership must be reclaimed here.
+            drop(unsafe { OwnedSocket::from_raw_socket(fd) });
+            Err(err)
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum SockAddr {
@@ -196,6 +338,8 @@ impl UnixListenerSpec {
 pub struct SocketHolder {
     socket: Option<Socket>,
     uds: bool,
+    backlog: i32,
+    listening: bool,
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
@@ -205,6 +349,8 @@ impl SocketHolder {
         Ok(Self {
             socket: Some(socket),
             uds: false,
+            backlog: spec.backlog,
+            listening: true,
         })
     }
 
@@ -213,14 +359,14 @@ impl SocketHolder {
         Ok(Self {
             socket: Some(socket),
             uds: true,
+            backlog: spec.backlog,
+            listening: true,
         })
     }
 
     #[cfg(not(Py_GIL_DISABLED))]
-    #[allow(clippy::unnecessary_wraps)]
     pub fn as_tcp_listener(&self) -> Result<TcpListener> {
-        let listener = unsafe { TcpListener::from_raw_fd(self.socket.as_ref().unwrap().as_raw_fd()) };
-        Ok(listener)
+        Ok(self.socket.as_ref().unwrap().try_clone()?.into())
     }
 
     #[cfg(Py_GIL_DISABLED)]
@@ -229,22 +375,13 @@ impl SocketHolder {
     }
 
     #[cfg(not(Py_GIL_DISABLED))]
-    #[allow(clippy::unnecessary_wraps)]
     pub fn as_unix_listener(&self) -> Result<UnixListener> {
-        let listener = unsafe { UnixListener::from_raw_fd(self.socket.as_ref().unwrap().as_raw_fd()) };
-        Ok(listener)
+        Ok(self.socket.as_ref().unwrap().try_clone()?.into())
     }
 
     #[cfg(Py_GIL_DISABLED)]
     pub fn as_unix_listener(&self) -> Result<UnixListener> {
         Ok(self.socket.as_ref().unwrap().try_clone()?.into())
-    }
-}
-
-#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
-impl Drop for SocketHolder {
-    fn drop(&mut self) {
-        std::mem::forget(self.socket.take());
     }
 }
 
@@ -252,21 +389,19 @@ impl Drop for SocketHolder {
 #[pymethods]
 impl SocketHolder {
     #[new]
-    pub fn new(fd: i32, uds: bool) -> Self {
-        let socket = unsafe { Socket::from_raw_fd(fd) };
-        Self {
-            socket: Some(socket),
-            uds,
-        }
+    #[pyo3(signature = (socket, backlog))]
+    pub fn new(socket: &Bound<PyAny>, backlog: i32) -> PyResult<Self> {
+        let socket = socket_from_py(socket)?;
+        Ok(Self {
+            socket: Some(socket.socket),
+            uds: socket.uds,
+            backlog,
+            listening: socket.listening,
+        })
     }
 
-    pub fn __getstate__(&self, py: Python) -> Py<PyAny> {
-        let fd = self.socket.as_ref().unwrap().as_raw_fd();
-        (fd, self.uds).into_py_any(py).unwrap()
-    }
-
-    pub fn get_fd(&self, py: Python) -> Py<PyAny> {
-        self.socket.as_ref().unwrap().as_raw_fd().into_py_any(py).unwrap()
+    pub fn get_socket(&self, py: Python) -> PyResult<Py<PyAny>> {
+        socket_to_py(py, self.socket.as_ref().unwrap().try_clone()?)
     }
 
     pub fn is_uds(&self) -> bool {
@@ -280,6 +415,7 @@ pub struct SocketHolder {
     socket: Option<Socket>,
     uds: bool,
     backlog: i32,
+    listening: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -290,6 +426,7 @@ impl SocketHolder {
             socket: Some(socket),
             uds: false,
             backlog: spec.backlog,
+            listening: false,
         })
     }
 
@@ -299,36 +436,24 @@ impl SocketHolder {
             socket: Some(socket),
             uds: true,
             backlog: spec.backlog,
+            listening: false,
         })
     }
 
     pub fn as_tcp_listener(&self) -> Result<TcpListener> {
-        let socket = self.socket.as_ref().unwrap();
-        socket.listen(self.backlog)?;
-        let listener = unsafe { TcpListener::from_raw_fd(socket.as_raw_fd()) };
-        Ok(listener)
+        let socket = self.socket.as_ref().unwrap().try_clone()?;
+        if !self.listening {
+            socket.listen(self.backlog)?;
+        }
+        Ok(socket.into())
     }
 
-    #[cfg(not(Py_GIL_DISABLED))]
     pub fn as_unix_listener(&self) -> Result<UnixListener> {
-        let socket = self.socket.as_ref().unwrap();
-        socket.listen(self.backlog)?;
-        let listener = unsafe { UnixListener::from_raw_fd(socket.as_raw_fd()) };
-        Ok(listener)
-    }
-
-    #[cfg(Py_GIL_DISABLED)]
-    pub fn as_unix_listener(&self) -> Result<UnixListener> {
-        let socket = self.socket.as_ref().unwrap();
-        socket.listen(self.backlog)?;
-        Ok(socket.try_clone()?.into())
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-impl Drop for SocketHolder {
-    fn drop(&mut self) {
-        std::mem::forget(self.socket.take());
+        let socket = self.socket.as_ref().unwrap().try_clone()?;
+        if !self.listening {
+            socket.listen(self.backlog)?;
+        }
+        Ok(socket.into())
     }
 }
 
@@ -336,22 +461,19 @@ impl Drop for SocketHolder {
 #[pymethods]
 impl SocketHolder {
     #[new]
-    pub fn new(fd: i32, uds: bool, backlog: i32) -> Self {
-        let socket = unsafe { Socket::from_raw_fd(fd) };
-        Self {
-            socket: Some(socket),
-            uds,
+    #[pyo3(signature = (socket, backlog))]
+    pub fn new(socket: &Bound<PyAny>, backlog: i32) -> PyResult<Self> {
+        let socket = socket_from_py(socket)?;
+        Ok(Self {
+            socket: Some(socket.socket),
+            uds: socket.uds,
             backlog,
-        }
+            listening: socket.listening,
+        })
     }
 
-    pub fn __getstate__(&self, py: Python) -> Py<PyAny> {
-        let fd = self.socket.as_ref().unwrap().as_raw_fd();
-        (fd, self.uds, self.backlog).into_py_any(py).unwrap()
-    }
-
-    pub fn get_fd(&self, py: Python) -> Py<PyAny> {
-        self.socket.as_ref().unwrap().as_raw_fd().into_py_any(py).unwrap()
+    pub fn get_socket(&self, py: Python) -> PyResult<Py<PyAny>> {
+        socket_to_py(py, self.socket.as_ref().unwrap().try_clone()?)
     }
 
     pub fn is_uds(&self) -> bool {
@@ -362,18 +484,26 @@ impl SocketHolder {
 #[cfg(windows)]
 #[pyclass(frozen, module = "granian._granian")]
 pub struct SocketHolder {
-    socket: TcpListener,
+    socket: Socket,
+    uds: bool,
+    backlog: i32,
+    listening: bool,
 }
 
 #[cfg(windows)]
 impl SocketHolder {
     fn from_spec(spec: &ListenerSpec) -> Result<Self> {
         let socket = spec.as_socket()?;
-        Ok(Self { socket: socket.into() })
+        Ok(Self {
+            socket,
+            uds: false,
+            backlog: spec.backlog,
+            listening: true,
+        })
     }
 
     pub fn as_tcp_listener(&self) -> Result<TcpListener> {
-        Ok(self.socket.try_clone()?)
+        Ok(self.socket.try_clone()?.into())
     }
 }
 
@@ -381,18 +511,19 @@ impl SocketHolder {
 #[pymethods]
 impl SocketHolder {
     #[new]
-    pub fn new(fd: u64) -> Self {
-        let socket = unsafe { TcpListener::from_raw_socket(fd) };
-        Self { socket }
+    #[pyo3(signature = (socket, backlog))]
+    pub fn new(socket: &Bound<PyAny>, backlog: i32) -> PyResult<Self> {
+        let socket = socket_from_py(socket)?;
+        Ok(Self {
+            socket: socket.socket,
+            uds: socket.uds,
+            backlog,
+            listening: socket.listening,
+        })
     }
 
-    pub fn __getstate__(&self, py: Python) -> Py<PyAny> {
-        let fd = self.socket.as_raw_socket();
-        (fd,).into_py_any(py).unwrap()
-    }
-
-    pub fn get_fd(&self, py: Python) -> Py<PyAny> {
-        self.socket.as_raw_socket().into_py_any(py).unwrap()
+    pub fn get_socket(&self, py: Python) -> PyResult<Py<PyAny>> {
+        socket_to_py(py, self.socket.try_clone()?)
     }
 
     pub fn is_uds(&self) -> bool {
