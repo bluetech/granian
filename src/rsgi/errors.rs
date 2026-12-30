@@ -1,3 +1,5 @@
+#![allow(clippy::doc_markdown)]
+
 use pyo3::{create_exception, exceptions::PyRuntimeError};
 
 create_exception!(_granian, RSGIProtocolError, PyRuntimeError, "RSGIProtocolError");
