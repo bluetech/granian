@@ -278,8 +278,8 @@ class Server(AbstractEmbedServer[AsyncWorker]):
         logger.info('Shutting down granian')
         await self._stop_workers()
         self._call_hooks(self.hooks_shutdown)
-        if self.bind_uds and self.bind_uds.exists():
-            self.bind_uds.unlink()
+        self._drop_shared_socket()
+        self._unlink_pidfile()
 
     async def _serve(self, spawn_target, target_loader):
         target = target_loader()

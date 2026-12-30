@@ -16,6 +16,7 @@ from .._granian import MetricsAggregator, MetricsExporter, WorkerSignal
 from .._imports import dotenv, setproctitle, watchfiles
 from .._internal import build_env_loader, load_target
 from .._signals import set_main_signals
+from .._systemd import get_systemd_socket
 from ..constants import HTTPModes, Interfaces, Loops, PyRuntimes, RuntimeModes, SSLCipherSuites, SSLProtocols
 from ..errors import ConfigurationError, PidFileError
 from ..http import HTTP1Settings, HTTP2Settings
@@ -249,6 +250,9 @@ class AbstractServer(Generic[WT]):
         )
         self._ssp = None
         self._shd = None
+        self._systemd_socket = None
+        self._systemd_socket_checked = False
+        self._owns_uds = False
         self._metrics = MetricsAggregator(self.workers)
         self._metrics_exporter = MetricsExporter(self._metrics)
         self.wrks: list[WT] = []
@@ -335,6 +339,8 @@ class AbstractServer(Generic[WT]):
 
     @property
     def _bind_addr_fmt(self):
+        if self._systemd_socket:
+            return self._systemd_socket.display_address
         if self.bind_uds:
             return f'unix:{self.bind_uds}'
         bind_addr = f'[{self.bind_addr}]' if ':' in self.bind_addr else self.bind_addr
@@ -361,7 +367,19 @@ class AbstractServer(Generic[WT]):
         self.hooks_shutdown.append(hook)
         return hook
 
+    def _init_systemd_socket(self):
+        if self._systemd_socket_checked:
+            return
+        self._systemd_socket_checked = True
+        self._systemd_socket = get_systemd_socket()
+
     def _init_shared_socket(self):
+        self._init_systemd_socket()
+        if self._systemd_socket is not None:
+            self._ssp = None
+            self._shd = self._systemd_socket.holder
+            return
+
         if self.bind_uds:
             self._ssp = UnixSocketSpec(str(self.bind_uds), self.backlog, self.uds_permissions)
         else:
@@ -370,10 +388,12 @@ class AbstractServer(Generic[WT]):
                 self._ssp.build()
                 return
         self._shd = self._ssp.build()
+        self._owns_uds = self.bind_uds is not None
         self._ssp = None
 
     def _drop_shared_socket(self):
         self._shd = None
+        self._systemd_socket = None
 
     def signal_handler_interrupt(self, *args, **kwargs):
         self.interrupt_signal = True
@@ -495,7 +515,7 @@ class AbstractServer(Generic[WT]):
         self._write_pid()
 
     def _unlink_pidfile(self):
-        if self.bind_uds and self.bind_uds.exists():
+        if self._owns_uds and self.bind_uds and self.bind_uds.exists():
             self.bind_uds.unlink()
 
         if not (self.pid_file and self.pid_file.exists()):
@@ -724,6 +744,8 @@ class AbstractServer(Generic[WT]):
                     'Number of workers will now fallback to 1.'
                 )
 
+        self._init_systemd_socket()
+
         if self.bind_uds and sys.platform == 'win32':
             logger.error('Unix Domain sockets are not available on Windows')
             raise ConfigurationError('uds')
@@ -782,6 +804,7 @@ class AbstractServer(Generic[WT]):
             sys.platform == 'linux'
             and self.workers > 1
             and (self.workers_lifetime is not None or self.workers_rss is not None)
+            and self._systemd_socket is None
             and not self.bind_uds
             and not _tcp_migrate_req_enabled()
         ):

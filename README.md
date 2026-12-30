@@ -588,6 +588,46 @@ Since altering the request scope based on values from headers is security-sensit
 
 The `trusted_hosts` argument accepts either a string or a list of strings, where valid values are IP addresses (for example, `192.0.2.1` or `fd12:3456:789a::1`) and CIDR ranges (for example, `192.0.2.0/24` or `2001:db8:abcd::/48`). The special *catch-all value* `"*"` (or `["*"]`) will make Granian trust all hosts and effectively disable the security check.
 
+## Systemd socket activation
+
+Granian automatically adopts a listening socket passed by systemd when the `LISTEN_PID`, `LISTEN_FDS` and optional `LISTEN_FDNAMES` environment variables refer to the Granian process. No command-line flag is required.
+
+Only one activated socket is currently supported. It can be an IPv4, IPv6, or Unix domain stream socket, and is used by all worker processes and runtime threads. Granian validates that the descriptor is a listening stream socket and fails with a configuration error for malformed activation data or multiple descriptors. Once the socket is adopted, the activation environment variables are removed before workers are spawned.
+
+The socket unit owns the listening configuration. Its address, backlog, and Unix socket permissions take precedence over Granian's `--host`, `--port`, `--uds`, `--backlog`, and `--uds-permissions` options. Granian's TLS options still control TLS termination on the activated socket.
+
+Use `Accept=no`: Granian expects one persistent listening socket, not one accepted client connection per service instance.
+
+For example, `granian.socket` can listen on TCP:
+
+```ini
+[Socket]
+ListenStream=127.0.0.1:8000
+Accept=no
+FileDescriptorName=granian
+
+[Install]
+WantedBy=sockets.target
+```
+
+and `granian.service` can run the application:
+
+```ini
+[Unit]
+Requires=granian.socket
+After=granian.socket
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/myapp
+ExecStart=/path/to/venv/bin/granian package:app --interface asgi
+
+[Install]
+WantedBy=multi-user.target
+```
+
+For a Unix domain socket, replace `ListenStream` with a filesystem path such as `ListenStream=/run/granian.sock` and configure `SocketMode=` as needed. Systemd remains responsible for the socket path; Granian does not remove an activated Unix socket during shutdown.
+
 ## Free-threaded Python
 
 Since version 2.0 Granian supports free-threaded Python. While the installation process remains the same, as wheels for the free-threaded version are published separately, here we list some key differences from the GIL version.
